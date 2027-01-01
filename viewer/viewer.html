@@ -1,0 +1,183 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SPASIM — episode viewer</title>
+<style>
+  :root { --orange:#ff9a3c; --orange-dim:#b8641e; --green:#39ff6a; --red:#ff5c5c; --dim:#5a5a6a; --bg:#07070a; }
+  * { box-sizing:border-box; }
+  html,body { margin:0; background:var(--bg); color:#e8e2d6; font:14px/1.35 "JetBrains Mono",Menlo,Consolas,monospace; }
+  body { display:grid; grid-template-columns: minmax(0,1fr) 320px; grid-template-rows: auto minmax(0,1fr) auto; height:100vh; gap:8px; padding:8px; }
+  header { grid-column:1/3; display:flex; align-items:center; gap:14px; flex-wrap:wrap; }
+  h1 { margin:0; font:600 18px/1 "Playfair Display",Georgia,serif; letter-spacing:.18em; color:var(--orange); text-shadow:0 0 12px rgba(255,154,60,.55); }
+  header .sub { color:var(--dim); }
+  header label, header button { background:#12121a; color:#e8e2d6; border:1px solid #2a2a36; border-radius:4px; padding:6px 10px; cursor:pointer; }
+  header button:hover, header label:hover { border-color:var(--orange); }
+  header input[type=file] { display:none; }
+  #panel { position:relative; background:#000; border:1px solid #222; border-radius:6px; overflow:hidden; min-height:240px; }
+  canvas { display:block; width:100%; height:100%; }
+  #drop { position:absolute; inset:0; display:none; place-items:center; color:var(--orange); background:rgba(0,0,0,.7); font-size:16px; pointer-events:none; }
+  #panel.drag #drop { display:grid; }
+  aside { display:flex; flex-direction:column; gap:8px; min-height:0; }
+  .card { background:#0d0d13; border:1px solid #1f1f2a; border-radius:6px; padding:10px 12px; }
+  .card h2 { margin:0 0 6px; font:600 11px/1 monospace; letter-spacing:.2em; color:var(--dim); text-transform:uppercase; }
+  #hud { font-size:13px; }
+  #hud .row { display:flex; justify-content:space-between; gap:8px; padding:2px 0; border-bottom:1px dotted #1c1c26; }
+  #hud .row span:last-child { color:var(--orange); }
+  #scanner { list-style:none; margin:0; padding:0; font-size:12px; max-height:34vh; overflow:auto; }
+  #scanner li { display:flex; justify-content:space-between; padding:2px 0; }
+  #scanner .enemy { color:var(--red); } #scanner .ally { color:var(--green); } #scanner .planet { color:var(--dim); }
+  #scanner .beam { color:#fff; background:rgba(255,92,92,.25); border-radius:3px; padding:0 4px; }
+  #log { font-size:12px; color:var(--dim); max-height:18vh; overflow:auto; }
+  #log .hit { color:var(--orange); }
+  footer { grid-column:1/3; display:flex; align-items:center; gap:10px; }
+  footer button { background:#12121a; color:var(--orange); border:1px solid #2a2a36; border-radius:4px; padding:6px 12px; cursor:pointer; }
+  #timeline { flex:1; accent-color:var(--orange); }
+  #tick { min-width:110px; color:var(--orange); }
+  @media (max-width: 900px) { body { grid-template-columns:1fr; grid-template-rows:auto auto auto auto auto; height:auto; } header,footer { grid-column:1; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>SPASIM</h1>
+  <span class="sub">episode viewer — the 1974 PLATO panel, replayed</span>
+  <label>open episode (.jsonl)<input id="file" type="file" accept=".jsonl,.json"></label>
+  <button id="sample">load sample</button>
+  <span class="sub" id="meta"></span>
+</header>
+<div id="panel"><canvas id="cv"></canvas><div id="drop">drop an episode</div></div>
+<aside>
+  <div class="card"><h2>console</h2><div id="hud"></div></div>
+  <div class="card"><h2>scanner</h2><ul id="scanner"></ul></div>
+  <div class="card"><h2>log</h2><div id="log"></div></div>
+</aside>
+<footer>
+  <button id="play">▶</button>
+  <input id="timeline" type="range" min="0" max="0" value="0">
+  <span id="tick">tick 0</span>
+</footer>
+<script>
+(() => {
+  // ---- model -------------------------------------------------------------------
+  const $ = id => document.getElementById(id);
+  const cv = $('cv'), ctx = cv.getContext('2d');
+  let episode = [], idx = 0, playing = false, timer = null, agent = 0;
+
+  const COL = { orange:'#ff9a3c', green:'#39ff6a', red:'#ff5c5c', dim:'#5a5a6a', white:'#f4f1ea' };
+  const SIZE = { ship:3, base:200, torp:0.5, planet:10000 };
+
+  function forward(h) { // ro from +z, thta in xy
+    const ro = h.ro * Math.PI/180, th = h.thta * Math.PI/180;
+    return [Math.sin(ro)*Math.cos(th), Math.sin(ro)*Math.sin(th), Math.cos(ro)];
+  }
+  function frame(h) { // orthonormal basis: f forward, r right, u up
+    const f = forward(h), th = h.thta*Math.PI/180;
+    const r = [-Math.sin(th), Math.cos(th), 0];
+    const ro = h.ro*Math.PI/180;
+    const u = [-Math.cos(ro)*Math.cos(th), -Math.cos(ro)*Math.sin(th), Math.sin(ro)];
+    return { f, r, u };
+  }
+  const dot = (a,b) => a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
+  // Project a bearing (unit, world axes) into the panel: returns [x,y,depth] in tangent units.
+  function project(F, b) {
+    const d = dot(b, F.f); if (d <= 1e-6) return null;
+    return [dot(b, F.r)/d, dot(b, F.u)/d, d];
+  }
+
+  // ---- parsing -----------------------------------------------------------------
+  function loadText(text) {
+    episode = []; const lines = text.split('\n').filter(Boolean);
+    let meta = {};
+    for (const l of lines) {
+      let o; try { o = JSON.parse(l); } catch { continue; }
+      if (o.type === 'meta') meta = o;
+      else if (o.type === 'tick') episode.push(o);
+      else if (o.type === 'end') episode.push(o);
+    }
+    $('meta').textContent = meta.scenario ? `${meta.scenario} · seed ${meta.seed} · ${meta.agents} agents · ${episode.length} ticks` : `${episode.length} ticks`;
+    $('timeline').max = Math.max(0, episode.length - 1);
+    idx = 0; render();
+  }
+  $('file').onchange = e => { const f = e.target.files[0]; if (f) f.text().then(loadText); };
+  $('sample').onclick = () => fetch('sample-dogfight.jsonl').then(r => r.text()).then(loadText).catch(() => note('no sample next to this file'));
+  const panel = $('panel');
+  panel.addEventListener('dragover', e => { e.preventDefault(); panel.classList.add('drag'); });
+  panel.addEventListener('dragleave', () => panel.classList.remove('drag'));
+  panel.addEventListener('drop', e => { e.preventDefault(); panel.classList.remove('drag'); const f = e.dataTransfer.files[0]; if (f) f.text().then(loadText); });
+  window.addEventListener('paste', e => { const t = e.clipboardData.getData('text'); if (t.includes('"type":"tick"')) loadText(t); });
+
+  // ---- playback ----------------------------------------------------------------
+  function setTick(n) { idx = Math.max(0, Math.min(episode.length - 1, n)); $('timeline').value = idx; render(); }
+  $('timeline').oninput = e => { playing = false; clearInterval(timer); $('play').textContent = '▶'; setTick(+e.target.value); };
+  $('play').onclick = () => { playing = !playing; $('play').textContent = playing ? '❚❚' : '▶'; if (playing) timer = setInterval(() => { if (idx >= episode.length - 1) { playing = false; clearInterval(timer); $('play').textContent = '▶'; } else setTick(idx + 1); }, 180); };
+  window.addEventListener('keydown', e => { if (e.key === 'ArrowRight') setTick(idx + 1); if (e.key === 'ArrowLeft') setTick(idx - 1); if (e.key === ' ') { e.preventDefault(); $('play').click(); } });
+
+  // ---- rendering ---------------------------------------------------------------
+  function note(t) { $('log').innerHTML += `<div>${t}</div>`; }
+  function render() {
+    const tick = episode[idx]; if (!tick) return;
+    const o = tick.observations[agent]; if (!o) return;
+    $('tick').textContent = `tick ${tick.tick}`;
+    // canvas size
+    const W = panel.clientWidth, H = panel.clientHeight; const dpr = window.devicePixelRatio || 1;
+    if (cv.width !== W*dpr || cv.height !== H*dpr) { cv.width = W*dpr; cv.height = H*dpr; }
+    ctx.setTransform(dpr,0,0,dpr,0,0); ctx.fillStyle = '#000'; ctx.fillRect(0,0,W,H);
+    // faint PLATO grid
+    ctx.strokeStyle = 'rgba(255,154,60,0.06)'; ctx.lineWidth = 1;
+    for (let x = 0; x < W; x += W/16) { ctx.beginPath(); ctx.moveTo(x,0); ctx.lineTo(x,H); ctx.stroke(); }
+    for (let y = 0; y < H; y += H/16) { ctx.beginPath(); ctx.moveTo(0,y); ctx.lineTo(W,y); ctx.stroke(); }
+    if (!o.position) { hud(o, tick, null); return; }
+    const F = frame(o.heading);
+    const dist = Math.max(o.view_distance, 1e-6), vr = dist / Math.sqrt(25 + dist*dist);
+    const tanHalf = Math.sqrt(1 - vr*vr) / vr;          // cone edge in tangent units
+    const k = (Math.min(W, H) / 2) / tanHalf * 0.92;     // pixels per tangent unit
+    const cx = W/2, cy = H/2;
+    // cone edge
+    ctx.strokeStyle = 'rgba(255,154,60,0.25)'; ctx.beginPath(); ctx.arc(cx, cy, Math.min(W,H)/2*0.92, 0, Math.PI*2); ctx.stroke();
+    const place = b => { const p = project(F, b); if (!p) return null; return [cx + p[0]*k, cy - p[1]*k, p[2]]; };
+    const glyph = (x, y, kind, colour, range, inBeam, flash) => {
+      const s = Math.max(kind === 'planet' ? 6 : kind === 'base' ? 7 : 5, Math.min(80, SIZE[kind] / range * k));
+      ctx.save(); ctx.translate(x, y); ctx.shadowColor = colour; ctx.shadowBlur = flash ? 24 : 10; ctx.strokeStyle = flash ? COL.white : colour; ctx.fillStyle = colour; ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      if (kind === 'ship') { ctx.moveTo(6,0); ctx.lineTo(-4,4); ctx.lineTo(-2,0); ctx.lineTo(-4,-4); ctx.closePath(); ctx.stroke(); }
+      else if (kind === 'base') { ctx.strokeRect(-s/2,-s/2,s,s); ctx.strokeRect(-s/4,-s/4,s/2,s/2); }
+      else if (kind === 'torp') { ctx.arc(0,0,3,0,Math.PI*2); ctx.fill(); }
+      else { ctx.arc(0,0,s,0,Math.PI*2); ctx.stroke(); ctx.beginPath(); ctx.ellipse(0,0,s,s*0.35,0.6,0,Math.PI*2); ctx.stroke(); }
+      if (inBeam) { ctx.strokeStyle = COL.white; ctx.beginPath(); ctx.arc(0,0,12,0,Math.PI*2); ctx.stroke(); }
+      ctx.restore();
+    };
+    // planets, then objects
+    for (const p of o.planets) { const q = place(p.bearing); if (q) glyph(q[0], q[1], 'planet', p.team ? COL.orange : COL.dim, p.range, false, false); }
+    for (const s of o.objects) { const q = place(s.bearing); if (!q) continue; glyph(q[0], q[1], s.kind, s.allied ? COL.green : COL.red, s.range, s.in_beam, s.energy < 0); }
+    // crosshair
+    ctx.strokeStyle = COL.orange; ctx.lineWidth = 1.2; ctx.shadowColor = COL.orange; ctx.shadowBlur = 6;
+    ctx.beginPath(); ctx.moveTo(cx-10,cy); ctx.lineTo(cx-3,cy); ctx.moveTo(cx+3,cy); ctx.lineTo(cx+10,cy); ctx.moveTo(cx,cy-10); ctx.lineTo(cx,cy-3); ctx.moveTo(cx,cy+3); ctx.lineTo(cx,cy+10); ctx.stroke(); ctx.shadowBlur = 0;
+    hud(o, tick, F);
+  }
+  function hud(o, tick, F) {
+    const pct = x => (100*x).toFixed(1) + '%';
+    const rows = [
+      ['agent', `${o.team} · ${o.controlled}`],
+      ['heading', `θ ${o.heading.thta.toFixed(1)}°  ρ ${o.heading.ro.toFixed(1)}°`],
+      ['warp / speed', `${o.warp.toFixed(0)} / ${o.speed.toExponential(0)}`],
+      ['stopping', o.stopping_distance.toExponential(2)],
+      ['energy', o.energy.toExponential(2)], ['shields', o.shields.toExponential(2)], ['health', pct(o.health)],
+    ];
+    $('hud').innerHTML = rows.map(([k,v]) => `<div class="row"><span>${k}</span><span>${v}</span></div>`).join('');
+    const items = [];
+    for (const s of o.objects) items.push(`<li class="${s.allied?'ally':'enemy'}"><span>${s.id}</span><span>${Math.round(s.range).toLocaleString()}${s.in_beam?' <span class="beam">IN BEAM</span>':''}</span></li>`);
+    for (const p of o.planets) items.push(`<li class="planet"><span>planet ${p.id}${p.team?' ('+p.team+')':''}</span><span>${Math.round(p.range).toLocaleString()}</span></li>`);
+    $('scanner').innerHTML = items.join('') || '<li>nothing in range</li>';
+    const ev = (o.events||[]).filter(e => e.kind !== 'signedon');
+    if (ev.length) $('log').innerHTML = ev.map(e => `<div class="${/hit|down|destroyed/.test(e.kind)?'hit':''}">t${tick.tick} ${e.text}</div>`).join('') + $('log').innerHTML;
+  }
+  window.addEventListener('resize', () => render());
+  // a quiet opening screen until an episode is loaded
+  ctx.fillStyle = '#000'; ctx.fillRect(0,0,cv.width,cv.height);
+  note('open an episode exported by `spasim episode`, or paste one');
+  $('sample').click();
+})();
+</script>
+</body>
+</html>

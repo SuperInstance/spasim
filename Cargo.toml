@@ -1,0 +1,39 @@
+[package]
+name = "spasim"
+version = "0.5.1"
+edition = "2021"
+rust-version = "1.81"
+license = "MIT OR Apache-2.0"
+readme = "README.md"
+description = "SPASIM (1974, PLATO/TUTOR) reverse-engineered into a dependency-free, agent-native Rust training ground"
+# The source of this Rust re-implementation lives in this repository.
+# github.com/jabowery/spasim is the 1974 original's listing repo, kept
+# as historical context in HISTORY.md and never as a source link.
+repository = "https://github.com/SuperInstance/spasim"
+homepage = "https://crates.io/crates/spasim"
+documentation = "https://docs.rs/spasim"
+keywords = ["plato", "tutor", "spasim", "agent", "environment"]
+categories = ["games", "simulation", "science"]
+exclude = ["core", "spasim-0.5.0/**", "*.tar.gz", "research/", "target"]
+
+[lib]
+name = "spasim"
+path = "src/lib.rs"
+
+[[bin]]
+name = "spasim"
+path = "src/bin/spasim.rs"
+
+# The design constraint of this crate: *nothing* from crates.io.
+[dependencies]
+
+[dev-dependencies]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+
+[profile.dev]
+opt-level = 1
